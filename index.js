@@ -47,6 +47,22 @@ const sheetsAuth = new google.auth.GoogleAuth({
 const conversations = {};
 const conversationTimestamps = {};
 const activeLocks = {};
+const CONVO_TAB = process.env.GOOGLE_SHEETS_CONVO_TAB || 'Conversations';
+const conversationRows = {}; // phone number -> which row of the Conversations tab it lives on
+
+// Business owner's choice: delete chat backups after this many hours (0 = keep forever). Default 24.
+const RETENTION_HOURS = (process.env.CONVO_RETENTION_HOURS ?? '') === ''
+  ? 24
+  : Number(process.env.CONVO_RETENTION_HOURS);
+
+// "One at a time" rule for the Conversations tab: loads, saves and cleanups wait their turn,
+// so a cleanup can never shift rows while a save is writing (which could overwrite the wrong customer).
+let sheetQueue = Promise.resolve();
+function withSheetLock(task) {
+  const run = sheetQueue.then(task, task);
+  sheetQueue = run.catch(() => {});
+  return run;
+}
 const CONVERSATION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 const BUSINESS_NAME = process.env.BUSINESS_NAME || "Vics AC";
@@ -105,7 +121,7 @@ async function appendLeadToSheet(record) {
     await sheets.spreadsheets.values.append({
       spreadsheetId: SHEET_ID,
       range: `${SHEET_TAB}!A:F`,
-      valueInputOption: 'USER_ENTERED',
+      valueInputOption: 'RAW', // store exactly as-is, so "+1708..." keeps its plus sign
       requestBody: {
         values: [[
           record.updatedAt,
@@ -187,6 +203,135 @@ function initConversation(senderId) {
   return MISSED_CALL_GREETING;
 }
 
+// --- Conversation memory backup (survives server restarts) ---
+
+// On startup: make sure the "Conversations" tab exists in the sheet; create it if not.
+async function ensureConversationsTab() {
+  if (!SHEET_ID) return;
+  try {
+    const sheets = google.sheets({ version: 'v4', auth: sheetsAuth });
+    const meta = await sheets.spreadsheets.get({ spreadsheetId: SHEET_ID, fields: 'sheets.properties.title' });
+    const exists = meta.data.sheets.some(s => s.properties.title === CONVO_TAB);
+    if (!exists) {
+      await sheets.spreadsheets.batchUpdate({
+        spreadsheetId: SHEET_ID,
+        requestBody: { requests: [{ addSheet: { properties: { title: CONVO_TAB } } }] }
+      });
+      console.log(`[Memory] Created "${CONVO_TAB}" tab in the Google Sheet`);
+    }
+  } catch (err) {
+    console.error('[Memory] Could not check/create the conversations tab', err.message);
+  }
+}
+
+// If we don't remember this customer (e.g. after a restart), look them up in the sheet.
+async function loadConversation(senderId) {
+  if (conversations[senderId] || !SHEET_ID) return;
+  return withSheetLock(async () => {
+    try {
+      const sheets = google.sheets({ version: 'v4', auth: sheetsAuth });
+      const result = await sheets.spreadsheets.values.get({
+        spreadsheetId: SHEET_ID,
+        range: `${CONVO_TAB}!A:C`,
+        valueRenderOption: 'UNFORMATTED_VALUE'
+      });
+      const rows = result.data.values || [];
+      const index = rows.findIndex(row => row[0] === senderId);
+      if (index === -1) return; // brand-new customer, nothing saved yet
+      conversationRows[senderId] = index + 1;
+      const [, savedAt, historyJson] = rows[index];
+      conversations[senderId] = [
+        { role: 'system', content: SYSTEM_PROMPT },
+        ...JSON.parse(historyJson)
+      ];
+      conversationTimestamps[senderId] = Number(savedAt);
+      console.log(`[Memory] Restored conversation for ${senderId} from the sheet`);
+    } catch (err) {
+      console.error('[Memory] Load failed — starting this conversation fresh', err.message);
+    }
+  });
+}
+
+// After every exchange, write the conversation to the customer's row (or add a row if new).
+async function saveConversation(senderId) {
+  if (!SHEET_ID || !conversations[senderId]) return;
+  return withSheetLock(async () => {
+    if (!conversations[senderId]) return; // a cleanup may have just forgotten this chat
+    try {
+      const sheets = google.sheets({ version: 'v4', auth: sheetsAuth });
+      const row = [
+        senderId,
+        conversationTimestamps[senderId] || Date.now(),
+        JSON.stringify(conversations[senderId].slice(1)) // skip the system prompt
+      ];
+      const rowNumber = conversationRows[senderId];
+      if (rowNumber) {
+        await sheets.spreadsheets.values.update({
+          spreadsheetId: SHEET_ID,
+          range: `${CONVO_TAB}!A${rowNumber}:C${rowNumber}`,
+          valueInputOption: 'RAW',
+          requestBody: { values: [row] }
+        });
+      } else {
+        const result = await sheets.spreadsheets.values.append({
+          spreadsheetId: SHEET_ID,
+          range: `${CONVO_TAB}!A:C`,
+          valueInputOption: 'RAW',
+          insertDataOption: 'INSERT_ROWS',
+          requestBody: { values: [row] }
+        });
+        const match = /!A(\d+)/.exec(result.data.updates.updatedRange);
+        if (match) conversationRows[senderId] = Number(match[1]);
+      }
+    } catch (err) {
+      console.error('[Memory] Save failed', err.message);
+    }
+  });
+}
+
+// Hourly: delete chat backups older than the owner's chosen retention. Leads tab is never touched.
+async function cleanupOldConversations() {
+  if (!SHEET_ID || !(RETENTION_HOURS > 0)) return;
+  return withSheetLock(async () => {
+    try {
+      const sheets = google.sheets({ version: 'v4', auth: sheetsAuth });
+      const result = await sheets.spreadsheets.values.get({
+        spreadsheetId: SHEET_ID,
+        range: `${CONVO_TAB}!A:C`,
+        valueRenderOption: 'UNFORMATTED_VALUE'
+      });
+      const rows = result.data.values || [];
+      const cutoff = Date.now() - RETENTION_HOURS * 60 * 60 * 1000;
+      const oldRows = new Set();
+      rows.forEach((row, i) => {
+        if (row[0] && Number(row[1]) < cutoff) oldRows.add(i);
+      });
+      if (oldRows.size === 0) return;
+
+      const meta = await sheets.spreadsheets.get({ spreadsheetId: SHEET_ID, fields: 'sheets.properties' });
+      const tabId = meta.data.sheets.find(s => s.properties.title === CONVO_TAB).properties.sheetId;
+      // Delete from the bottom up so earlier deletions don't shift the rows we still need to delete.
+      const requests = [...oldRows].sort((a, b) => b - a).map(i => ({
+        deleteDimension: { range: { sheetId: tabId, dimension: 'ROWS', startIndex: i, endIndex: i + 1 } }
+      }));
+      await sheets.spreadsheets.batchUpdate({ spreadsheetId: SHEET_ID, requestBody: { requests } });
+
+      // Forget deleted chats in memory too, and re-map everyone else's (now shifted) row numbers.
+      for (const i of oldRows) {
+        delete conversations[rows[i][0]];
+        delete conversationTimestamps[rows[i][0]];
+      }
+      for (const phone of Object.keys(conversationRows)) delete conversationRows[phone];
+      rows.filter((_, i) => !oldRows.has(i)).forEach((row, i) => {
+        if (row[0]) conversationRows[row[0]] = i + 1;
+      });
+      console.log(`[Memory] Cleanup: deleted ${oldRows.size} chat backup(s) older than ${RETENTION_HOURS}h`);
+    } catch (err) {
+      console.error('[Memory] Cleanup failed', err.message);
+    }
+  });
+}
+
 function trimConversation(senderId) {
   const now = Date.now();
   if (conversationTimestamps[senderId] && now - conversationTimestamps[senderId] > CONVERSATION_TTL_MS) {
@@ -266,7 +411,9 @@ app.post('/voice', verifyTwilio, async (req, res) => {
   }
 
   console.log(`[Incoming Voice Call from] ${callerPhone}`);
+  await loadConversation(callerPhone); // finds their existing row so we reuse it instead of adding a duplicate
   initConversation(callerPhone);
+  await saveConversation(callerPhone);
 
   if (twilioClient && process.env.TWILIO_PHONE_NUMBER) {
     try {
@@ -304,6 +451,7 @@ app.post('/sms', verifyTwilio, (req, res) => {
   const currentTask = previousTask.then(async () => {
     try {
       console.log(`[Twilio] ${sender}: ${incomingMsg}`);
+      await loadConversation(sender);
       trimConversation(sender);
 
       const aiReply = await getAiReply(sender, incomingMsg);
@@ -311,6 +459,7 @@ app.post('/sms', verifyTwilio, (req, res) => {
       twiml.message(aiReply);
 
       res.type('text/xml').send(twiml.toString());
+      await saveConversation(sender); // reply is already on its way; now back it up
     } catch (err) {
       console.error('[SMS Webhook Error]', err);
       const twiml = new twilio.twiml.MessagingResponse();
@@ -326,6 +475,12 @@ app.post('/sms', verifyTwilio, (req, res) => {
   });
 });
 
-app.listen(process.env.PORT || 3000, () => {
+app.listen(process.env.PORT || 3000, async () => {
   console.log(`${BUSINESS_NAME} AI Receptionist running on http://localhost:${process.env.PORT || 3000}`);
+  await ensureConversationsTab();
+  console.log(RETENTION_HOURS > 0
+    ? `[Memory] Chat backups are deleted after ${RETENTION_HOURS} hours`
+    : '[Memory] Chat backups are kept forever (CONVO_RETENTION_HOURS=0)');
+  cleanupOldConversations();
+  setInterval(cleanupOldConversations, 60 * 60 * 1000); // every hour
 });
