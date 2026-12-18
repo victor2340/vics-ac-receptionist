@@ -1,3 +1,4 @@
 node_modules
 .env
 leads.json
+credentials.json

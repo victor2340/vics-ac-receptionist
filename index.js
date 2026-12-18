@@ -3,10 +3,28 @@ const fs = require('fs');
 const express = require('express');
 const twilio = require('twilio');
 const OpenAI = require('openai');
+const { google } = require('googleapis');
 
 const app = express();
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
+app.set('trust proxy', true); // we sit behind ngrok/Render, so trust the public host header
+
+// Security: only let genuine, signed Twilio webhooks reach /voice and /sms.
+function verifyTwilio(req, res, next) {
+  if (process.env.VALIDATE_TWILIO === 'false') return next();
+  const signature = req.headers['x-twilio-signature'];
+  const url = `https://${req.headers.host}${req.originalUrl}`;
+  const isValid = twilio.validateRequest(
+    process.env.TWILIO_AUTH_TOKEN,
+    signature,
+    url,
+    req.body
+  );
+  if (isValid) return next();
+  console.warn(`[Security] Rejected unsigned/forged request to ${req.originalUrl}`);
+  return res.status(403).send('Forbidden');
+}
 
 // 10-second timeout ensures OpenAI never hangs past Twilio's 15-second webhook window
 const openai = new OpenAI({
@@ -17,6 +35,14 @@ const openai = new OpenAI({
 const twilioClient = (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN)
   ? twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN)
   : null;
+
+// Google Sheets: the robot (service account) signs in using credentials.json
+const SHEET_ID = process.env.GOOGLE_SHEETS_ID;
+const SHEET_TAB = process.env.GOOGLE_SHEETS_TAB || 'Sheet1';
+const sheetsAuth = new google.auth.GoogleAuth({
+  keyFile: 'credentials.json',
+  scopes: ['https://www.googleapis.com/auth/spreadsheets']
+});
 
 const conversations = {};
 const conversationTimestamps = {};
@@ -69,6 +95,34 @@ const LEAD_TOOLS = [
   }
 ];
 
+async function appendLeadToSheet(record) {
+  if (!SHEET_ID) {
+    console.warn('[Sheets] GOOGLE_SHEETS_ID not set — skipping sheet write');
+    return;
+  }
+  try {
+    const sheets = google.sheets({ version: 'v4', auth: sheetsAuth });
+    await sheets.spreadsheets.values.append({
+      spreadsheetId: SHEET_ID,
+      range: `${SHEET_TAB}!A:F`,
+      valueInputOption: 'USER_ENTERED',
+      requestBody: {
+        values: [[
+          record.updatedAt,
+          record.contact,
+          record.name,
+          record.issue,
+          record.location,
+          record.notes
+        ]]
+      }
+    });
+    console.log('[Sheets] Lead appended to Google Sheet');
+  } catch (err) {
+    console.error('[Sheets Append Failed]', err.message);
+  }
+}
+
 async function saveLeadToFile(senderId, leadData) {
   let leads = [];
   try {
@@ -88,6 +142,9 @@ async function saveLeadToFile(senderId, leadData) {
     location: leadData.location,
     notes: leadData.notes || 'None'
   };
+
+  // Persist to Google Sheets (survives cloud restarts, unlike the local file)
+  await appendLeadToSheet(record);
 
   const existingIndex = leads.findIndex(item => item.contact === senderId);
   if (existingIndex !== -1) {
@@ -202,7 +259,7 @@ app.get('/', (req, res) => {
 });
 
 // 1. Twilio Voice Webhook (Missed-Call Trigger)
-app.post('/voice', async (req, res) => {
+app.post('/voice', verifyTwilio, async (req, res) => {
   const callerPhone = req.body.From;
   if (!callerPhone) {
     return res.sendStatus(400);
@@ -235,7 +292,7 @@ app.post('/voice', async (req, res) => {
 });
 
 // 2. Twilio SMS Webhook (2-Way AI Receptionist)
-app.post('/sms', (req, res) => {
+app.post('/sms', verifyTwilio, (req, res) => {
   const sender = req.body.From;
   const incomingMsg = (req.body.Body || '').trim();
 
